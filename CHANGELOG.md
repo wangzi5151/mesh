@@ -12,6 +12,11 @@
   在途作业上限（默认 200）。`mesh hub --rate-limit/--rate-window/--max-inflight`
   可调，0 = 不限。本地 CLI 提交不设限 —— 那是机器主人自己。
 
+### 工程
+
+- PyPI 分发名定为 `p2pmesh`（`mesh` / `mesh-net` 都被 PyPI 的名字相似度检查
+  拦下）；import 名不变，仍是 `mesh`。
+
 ## 0.5.0
 
 分发不只要"送到"，还要"没踩到别人的改动"；控制面不用再为改节点重启。

@@ -40,7 +40,7 @@ replace your agents, and is not a cloud service. Three things, done properly:
 ## Install
 
 ```sh
-pip install mesh-net        # or clone and run: python3 -m mesh.cli --help
+pip install p2pmesh        # or clone and run: python3 -m mesh.cli --help
 ```
 
 Python 3.8+, **zero third-party dependencies at runtime** (the target environment is

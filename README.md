@@ -45,14 +45,14 @@ Mesh 只做三件事，做扎实：
 
 ```sh
 # 1. PyPI（推荐，装完直接敲 mesh）
-pip install mesh-net
+pip install p2pmesh
 
 # 2. 克隆即用（零安装，运行时零第三方依赖）
 git clone https://github.com/wangzi5151/mesh && cd mesh
 python3 -m mesh.cli --help
 
 # 3. 装进 PATH 但不走 PyPI
-pip install "mesh-net @ git+https://github.com/wangzi5151/mesh"
+pip install "p2pmesh @ git+https://github.com/wangzi5151/mesh"
 ```
 
 只需要 Python 3.8 以上。
