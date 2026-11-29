@@ -40,7 +40,25 @@ from __future__ import annotations
 
 from . import address, agent, auth, capability, delta, hub, queue, task, wire
 
-__version__ = "0.4.0"
+def _detect_version():
+    """版本号从包元数据读（pip install 后准确）；跑源码时从 pyproject.toml 读。"""
+    try:
+        from importlib.metadata import version
+        return version("p2pmesh")
+    except Exception:
+        pass
+    try:
+        import os, re
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "pyproject.toml"), encoding="utf-8") as f:
+            m = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return "0.0.0"
+
+__version__ = _detect_version()
 PROTO = 2                  # 0.3 加了 rm（分发时同步删除）；旧节点会缺这一条
 NAME = "mesh"
 
