@@ -133,7 +133,7 @@ make lint     # zero-third-party-dependency check (hard CI gate)
 make demo     # end-to-end demo
 ```
 
-584 tests, all on real paths: the scheduler tests really start HTTP servers and nodes,
+595 tests, all on real paths: the scheduler tests really start HTTP servers and nodes,
 really dispatch jobs, really write files. Mocking out the network can't reach the
 failure paths — and the failure paths are exactly where this kind of code is wrong
 (nodes dropping, leases expiring, out-of-scope writes, duplicate execution).

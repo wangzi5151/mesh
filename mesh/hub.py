@@ -56,6 +56,10 @@ SYNC_MAX_ATTEMPTS = 10       # 十次都送不到就置为 failed，等 mesh syn
 SYNC_BATCH = 8               # 一轮最多补几个目标
 SYNC_BUDGET = 60.0           # 一轮补送最多花这么久（别让一个卡住的目标拖住调度）
 
+DEFAULT_RATE_LIMIT = 30      # 每个令牌每窗口最多提交这么多次
+DEFAULT_RATE_WINDOW = 60.0   # 窗口长度（秒）
+DEFAULT_MAX_INFLIGHT = 200   # 每个项目在途（blocked/queued/running）作业上限
+
 # 每个 RPC 方法需要什么权限。没列出来的方法一律按 admin 处理 —— 加了新方法
 # 忘了写在这里，是"默认更严"，不是"默认放行"。
 RPC_ACTION = {
@@ -165,6 +169,39 @@ def _backoff(attempts):
     return min(SYNC_RETRY_MAX, SYNC_RETRY_BASE * (2 ** (max(1, attempts) - 1)))
 
 
+class RateLimiter(object):
+    """按 key 的滑动窗口计数（key 是令牌哈希）。
+
+    不用令牌桶：这里限的是"提交计划"这种低频重操作，要的是"每分钟最多 N 次"
+    这种能写进文档的硬规则，不是流量整形。窗口内的旧时间戳惰性清理，
+    key 的数量受令牌数约束，不会无限涨。
+    """
+
+    __slots__ = ("limit", "window", "_hits", "_lock")
+
+    def __init__(self, limit, window):
+        self.limit = int(limit)
+        self.window = float(window)
+        self._hits = {}
+        self._lock = threading.Lock()
+
+    def check(self, key, now=None):
+        """没超限记一次并返回 ``(True, 0)``；超限返回 ``(False, 还要等几秒)``。
+
+        ``limit <= 0`` 表示不限流。
+        """
+        if self.limit <= 0:
+            return True, 0
+        now = now or time.time()
+        with self._lock:
+            hits = [t for t in self._hits.get(key, ()) if now - t < self.window]
+            if len(hits) >= self.limit:
+                return False, max(1, int(self.window - (now - hits[0])) + 1)
+            hits.append(now)
+            self._hits[key] = hits
+        return True, 0
+
+
 class HubError(Exception):
     """控制面拒绝：计划有冲突、节点未注册等。"""
 
@@ -270,7 +307,9 @@ class Hub(object):
     def __init__(self, db_path, token="", ttl=capability.STALE_TTL,
                  poll=DEFAULT_POLL, dispatch_timeout=DEFAULT_DISPATCH_TIMEOUT,
                  lease=None, mirror=None, auth=None, leader_ttl=DEFAULT_LEADER_TTL,
-                 ca=None, tls_insecure=False, load_nodes=True):
+                 ca=None, tls_insecure=False, load_nodes=True,
+                 rate_limit=DEFAULT_RATE_LIMIT, rate_window=DEFAULT_RATE_WINDOW,
+                 max_inflight=DEFAULT_MAX_INFLIGHT):
         # 租约必须比派发超时更长。否则一个还在节点上正常跑的长作业会被
         # `reap` 判定成掉线作业、退回队列、再由别的节点重跑一遍 —— 同一份
         # 改动被执行两次，正是租约机制本该防住的事。默认按派发超时再加余量。
@@ -292,6 +331,9 @@ class Hub(object):
         self.leader_ttl = float(leader_ttl)
         self._leader = False
         self._refs = {}
+        # 限流：每令牌提交频次（远程 RPC）+ 每项目在途作业上限（远程和本地都算）
+        self._limiter = RateLimiter(rate_limit, rate_window)
+        self.max_inflight = int(max_inflight)
         # 热加载状态：库里的节点 id 集合 + 上一次看到的变更签名。
         # add_node(persist=False) 的节点不在库里，热加载不能把它冲掉。
         self._persisted = set()
@@ -428,6 +470,12 @@ class Hub(object):
             raise HubError("计划里有未排序的写冲突（%d 处）：%s" % (len(conflicts), detail))
 
         jobs = plan.to_jobs()
+        # 在途上限：队列被灌爆比单次提交慢更致命 —— 调度器每轮只扫 MAX_READY_SCAN
+        if self.max_inflight > 0:
+            live = self.queue.inflight(plan.project)
+            if live + len(jobs) > self.max_inflight:
+                raise HubError("项目 %s 在途作业 %d 条，超过上限 %d（跑完再交，或调 --max-inflight）"
+                               % (plan.project, live, self.max_inflight))
         self.queue.add_many(jobs)
         return [j.id for j in jobs]
 
@@ -1119,7 +1167,18 @@ class Hub(object):
             project = plan.get("project") if isinstance(plan, dict) else None
         elif isinstance(payload, dict):
             project = payload.get("project")
-        return self.auth.allow(token, action, project)
+        allowed, why = self.auth.allow(token, action, project)
+        if not allowed:
+            return allowed, why
+        # 提交限流按令牌算：谁的令牌谁的额度，一个租户刷提交不能堵死别人。
+        # 只挡远程 RPC —— 本地 CLI 直接写队列，是机器主人自己，不设限。
+        if name == "submit":
+            key = auth_mod.hash_token(token) if token else "-"
+            ok, retry_in = self._limiter.check(key)
+            if not ok:
+                return False, "提交太频繁（每 %d 秒最多 %d 次），%d 秒后再试" % (
+                    int(self._limiter.window), self._limiter.limit, retry_in)
+        return True, ""
 
     def build_server(self, host="127.0.0.1", port=0, tls=None):
         """把控制面挂成一个 HTTP 服务：``POST /rpc/<方法>`` 给脚本，

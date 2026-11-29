@@ -1024,3 +1024,18 @@ class Queue(object):
             rows = self._db.execute(
                 "SELECT state, COUNT(*) as cnt FROM jobs GROUP BY state").fetchall()
         return {r["state"]: r["cnt"] for r in rows}
+
+    def inflight(self, project=None):
+        """在途作业数（blocked/queued/running）——限流用。
+
+        算"没跑完的"而不是"queued 的"：一条 running 作业占的调度资源
+        不比 queued 少，限流要防的是把调度器淹没。
+        """
+        sql = "SELECT COUNT(*) AS cnt FROM jobs WHERE state IN (?,?,?)"
+        args = [BLOCKED, QUEUED, RUNNING]
+        if project:
+            sql += " AND project=?"
+            args.append(project)
+        with self._lock:
+            row = self._db.execute(sql, args).fetchone()
+        return row["cnt"]

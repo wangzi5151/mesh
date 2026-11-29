@@ -254,7 +254,9 @@ def cmd_hub(args):
     hub = hub_mod.Hub(
         args.db, token=args.token or "", poll=args.interval, ttl=args.ttl,
         dispatch_timeout=args.dispatch_timeout, lease=args.lease,
-        mirror=args.mirror, ca=args.tls_ca, tls_insecure=args.tls_insecure)
+        mirror=args.mirror, ca=args.tls_ca, tls_insecure=args.tls_insecure,
+        rate_limit=args.rate_limit, rate_window=args.rate_window,
+        max_inflight=args.max_inflight)
     # 令牌从库里读；--token 额外算一把管理员口令
     hub.auth = auth_mod.Auth.from_store(
         hub.queue, admin_tokens=[args.token] if args.token else [])
@@ -896,6 +898,14 @@ def build_parser():
                    help="单个作业派发的超时（秒）")
     p.add_argument("--lease", type=float, default=None,
                    help="租约秒数（默认 = 派发超时 + 60）")
+    p.add_argument("--rate-limit", type=int, default=hub_mod.DEFAULT_RATE_LIMIT,
+                   help="每个令牌每窗口最多提交次数（0 = 不限，默认 %d）"
+                        % hub_mod.DEFAULT_RATE_LIMIT)
+    p.add_argument("--rate-window", type=float, default=hub_mod.DEFAULT_RATE_WINDOW,
+                   help="限流窗口秒数（默认 %g）" % hub_mod.DEFAULT_RATE_WINDOW)
+    p.add_argument("--max-inflight", type=int, default=hub_mod.DEFAULT_MAX_INFLIGHT,
+                   help="每项目在途作业上限（0 = 不限，默认 %d）"
+                        % hub_mod.DEFAULT_MAX_INFLIGHT)
     p.add_argument("--once", action="store_true", help="只跑一轮就退出（调试用）")
     p.set_defaults(func=cmd_hub)
 

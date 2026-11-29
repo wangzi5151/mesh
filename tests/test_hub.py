@@ -767,6 +767,116 @@ class TestServer(HubBase):
 
 
 # --------------------------------------------------------------------------
+# 限流：每令牌提交频次 + 每项目在途上限
+# --------------------------------------------------------------------------
+class TestRateLimit(HubBase):
+    def hub_factory(self, **kw):
+        kw.setdefault("poll", 0.01)
+        h = H.Hub(self.db, **kw)
+        self._hubs.append(h)
+        return h
+
+    def serve_hub(self, **kw):
+        h = self.hub_factory(**kw)
+        srv = h.build_server(port=0)
+        srv.start()
+        self._servers.append(srv)
+        return h, srv
+
+    def plan_for(self, task_id):
+        return {"project": "p", "tasks": [{"id": task_id}]}
+
+    def test_too_many_submits_are_rejected(self):
+        _h, srv = self.serve_hub(token="tok", rate_limit=3)
+        client = W.Client(srv.url, token="tok")
+        for i in range(3):
+            client.call("submit", {"plan": self.plan_for("t%d" % i)})
+        with self.assertRaises(W.WireError) as ctx:
+            client.call("submit", {"plan": self.plan_for("t4")})
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertIn("提交太频繁", str(ctx.exception))
+
+    def test_window_slides(self):
+        _h, srv = self.serve_hub(token="tok", rate_limit=2, rate_window=0.2)
+        client = W.Client(srv.url, token="tok")
+        client.call("submit", {"plan": self.plan_for("a")})
+        client.call("submit", {"plan": self.plan_for("b")})
+        with self.assertRaises(W.WireError):
+            client.call("submit", {"plan": self.plan_for("c")})
+        time.sleep(0.25)                     # 窗口过了，额度回来
+        out = client.call("submit", {"plan": self.plan_for("d")})
+        self.assertEqual(out["ids"], ["d"])
+
+    def test_tokens_have_separate_quotas(self):
+        h, srv = self.serve_hub(token="admin", rate_limit=1)
+        h.auth.add("other", ["submit", "read"], project="", label="x")
+        admin = W.Client(srv.url, token="admin")
+        other = W.Client(srv.url, token="other")
+        admin.call("submit", {"plan": self.plan_for("a")})
+        with self.assertRaises(W.WireError):
+            admin.call("submit", {"plan": self.plan_for("b")})
+        out = other.call("submit", {"plan": self.plan_for("c")})
+        self.assertEqual(out["ids"], ["c"], "别人的额度不该被你用掉")
+
+    def test_reads_are_not_rate_limited(self):
+        _h, srv = self.serve_hub(token="tok", rate_limit=1)
+        client = W.Client(srv.url, token="tok")
+        client.call("submit", {"plan": self.plan_for("a")})
+        for _ in range(5):
+            self.assertEqual(client.call("status")["projects"], ["p"])
+
+    def test_zero_disables_rate_limit(self):
+        _h, srv = self.serve_hub(token="tok", rate_limit=0)
+        client = W.Client(srv.url, token="tok")
+        for i in range(20):
+            client.call("submit", {"plan": self.plan_for("t%d" % i)})
+
+    def test_local_submit_is_not_rate_limited(self):
+        """限流只管远程 RPC —— 机器主人用 CLI 提交不设限。"""
+        h, _srv = self.serve_hub(token="tok", rate_limit=1)
+        for i in range(5):
+            h.submit(self.plan_for("t%d" % i))       # 本地直调，不走 _auth_hook
+
+    def test_inflight_cap_rejects(self):
+        h, srv = self.serve_hub(token="tok", max_inflight=3)
+        client = W.Client(srv.url, token="tok")
+        client.call("submit", {"plan": {"project": "p",
+                                        "tasks": [{"id": "a"}, {"id": "b"}]}})
+        with self.assertRaises(W.WireError) as ctx:
+            client.call("submit", {"plan": {"project": "p",
+                                            "tasks": [{"id": "c"}, {"id": "d"}]}})
+        self.assertIn("在途作业", str(ctx.exception))
+
+    def test_inflight_cap_counts_running_and_blocked(self):
+        h = self.hub_factory(token="tok", max_inflight=2)
+        h.submit({"project": "p", "tasks": [
+            {"id": "a", "deps": ["b"]},          # blocked
+            {"id": "b"}]})
+        with self.assertRaises(H.HubError) as ctx:
+            h.submit({"project": "p", "tasks": [{"id": "c"}]})
+        self.assertIn("在途作业", str(ctx.exception))
+
+    def test_inflight_cap_is_per_project(self):
+        h = self.hub_factory(token="tok", max_inflight=1)
+        h.submit({"project": "p1", "tasks": [{"id": "a"}]})
+        out = h.submit({"project": "p2", "tasks": [{"id": "b"}]})
+        self.assertEqual(out, ["b"], "别的项目不受这个项目的上限影响")
+
+    def test_inflight_released_when_jobs_finish(self):
+        node, node_srv = self.node()
+        h = self.attach(self.hub_factory(token="tok", max_inflight=1),
+                        node, node_srv)
+        h.submit({"project": "p", "tasks": [{"id": "a"}]})
+        h.run_until_idle(timeout=10, poll=0.02)
+        out = h.submit({"project": "p", "tasks": [{"id": "b"}]})
+        self.assertEqual(out, ["b"], "跑完了额度就该放出来")
+
+    def test_zero_disables_inflight_cap(self):
+        h = self.hub_factory(token="tok", max_inflight=0)
+        h.submit({"project": "p", "tasks": [{"id": "t%d" % i} for i in range(30)]})
+
+
+# --------------------------------------------------------------------------
 # 节点清单持久化
 # --------------------------------------------------------------------------
 class TestNodePersistence(HubBase):
