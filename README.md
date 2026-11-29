@@ -37,9 +37,25 @@ Mesh 只做三件事，做扎实：
 
 一句话：**不训练模型、不替代 agent、不做云服务**。它只负责"谁在哪儿干什么、干完了没有"。
 
-## 五分钟跑起来
+## 安装
 
-只需要 Python 3.8 以上，不用 `pip install` 任何东西。
+三种方式，选一个：
+
+```sh
+# 1. PyPI（推荐，装完直接敲 mesh）
+pip install mesh-net
+
+# 2. 克隆即用（零安装，运行时零第三方依赖）
+git clone https://github.com/wangzi5151/mesh && cd mesh
+python3 -m mesh.cli --help
+
+# 3. 装进 PATH 但不走 PyPI
+pip install "mesh-net @ git+https://github.com/wangzi5151/mesh"
+```
+
+只需要 Python 3.8 以上。
+
+## 五分钟跑起来
 
 ### 先看它能不能跑
 

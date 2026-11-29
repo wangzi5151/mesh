@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mesh"
+name = "mesh-net"
 version = "0.4.0"
 description = "个人 AI 网格：把文件、能力、算力统一到一张网里，产物自动增量分发到各机器（零第三方依赖）"
 readme = "README.md"
