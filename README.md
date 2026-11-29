@@ -1,5 +1,7 @@
 # Mesh —— 个人 AI 网格
 
+> **English** — [README.en.md](README.en.md)
+
 [![CI](https://github.com/wangzi5151/mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/wangzi5151/mesh/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
 [![零第三方依赖](https://img.shields.io/badge/deps-0-brightgreen)](#开发)
