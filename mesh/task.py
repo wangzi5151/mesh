@@ -148,22 +148,32 @@ class SyncTarget(object):
 
     ``paths`` 是相对路径的 glob 过滤器（:func:`glob_match`），留空表示全部。
     字符串形式里带路径就当过滤器：``mesh://笔记本/work/docs`` 只同步 ``docs/`` 下面。
+
+    ``on_conflict`` 说目标上的文件**不是我们上次分发的那份**（被人改过）时怎么办：
+
+    - ``overwrite``（默认）——照推，但结果里标出哪些文件是冲突覆盖的；
+    - ``skip`` ——不碰它，记成 ``kept``；
+    - ``fail`` ——整个目标报错，等人工处理（补送也不会自动重试）。
     """
 
-    __slots__ = ("node", "env", "root", "paths")
+    __slots__ = ("node", "env", "root", "paths", "on_conflict")
 
-    def __init__(self, node, env="", root="", paths=None):
+    ON_CONFLICT = ("overwrite", "skip", "fail")
+
+    def __init__(self, node, env="", root="", paths=None, on_conflict="overwrite"):
         self.node = node
         self.env = env
         self.root = root
         self.paths = list(paths or [])
+        self.on_conflict = _clean_conflict(on_conflict)
 
     # -- 构造 ------------------------------------------------------------
     @classmethod
     def from_any(cls, obj):
         """字符串 / 对象 / 已解析的目标 → :class:`SyncTarget`（总是返回新对象）。"""
         if isinstance(obj, SyncTarget):
-            return cls(obj.node, obj.env, obj.root, list(obj.paths))
+            return cls(obj.node, obj.env, obj.root, list(obj.paths),
+                       obj.on_conflict)
         if isinstance(obj, str):
             return cls._from_str(obj)
         if isinstance(obj, dict):
@@ -173,6 +183,8 @@ class SyncTarget(object):
             target = cls._from_str(text)
             if obj.get("paths") is not None:
                 target.paths = _clean_paths(obj.get("paths"))
+            if obj.get("on_conflict") is not None:
+                target.on_conflict = _clean_conflict(obj.get("on_conflict"))
             return target
         raise PlanError("分发目标必须是字符串或对象，收到 %s" % type(obj).__name__)
 
@@ -197,6 +209,8 @@ class SyncTarget(object):
         out = {"to": str(self)}
         if self.paths:
             out["paths"] = list(self.paths)
+        if self.on_conflict != "overwrite":
+            out["on_conflict"] = self.on_conflict
         return out
 
     def key(self):
@@ -234,12 +248,23 @@ def _clean_paths(paths):
     return out
 
 
+def _clean_conflict(value):
+    """``on_conflict`` 只认三个值，写错在提交时就挡下来。"""
+    value = (value or "overwrite").strip().lower()
+    if value not in SyncTarget.ON_CONFLICT:
+        raise PlanError("on_conflict 只能是 %s，收到 %r"
+                        % ("/".join(SyncTarget.ON_CONFLICT), value))
+    return value
+
+
 def merge_sync(*groups):
     """把多组分发目标合并去重。
 
     同一个 ``节点/root`` 写了两次时合并过滤器：任意一处留空（=全部）就按全部算，
-    否则取并集。返回的总是新对象，改它不会影响计划里的原值。
+    否则取并集。``on_conflict`` 不一致时取更保守的（fail > skip > overwrite）——
+    两处要求冲突时，宁可少覆盖也不能多覆盖。返回的总是新对象，改它不会影响计划里的原值。
     """
+    strict = {"overwrite": 0, "skip": 1, "fail": 2}
     order, by_key = [], {}
     for group in groups:
         for item in group or []:
@@ -256,6 +281,8 @@ def merge_sync(*groups):
                 for pat in target.paths:
                     if pat not in current.paths:
                         current.paths.append(pat)
+            if strict.get(target.on_conflict, 0) > strict.get(current.on_conflict, 0):
+                current.on_conflict = target.on_conflict
     return [by_key[k] for k in order]
 
 

@@ -292,6 +292,10 @@ class Hub(object):
         self.leader_ttl = float(leader_ttl)
         self._leader = False
         self._refs = {}
+        # 热加载状态：库里的节点 id 集合 + 上一次看到的变更签名。
+        # add_node(persist=False) 的节点不在库里，热加载不能把它冲掉。
+        self._persisted = set()
+        self._nodes_rev = None
         self._lock = threading.RLock()
         if load_nodes:
             self._load_nodes()
@@ -308,6 +312,9 @@ class Hub(object):
             self._refs[node_id] = ref
         if persist:
             self.queue.save_node(node_id, ref.url, token, ref.tags, ref.weight)
+            self._persisted.add(node_id)
+            # 自己写的，签名跟上 —— 不然下一轮热加载把这次写误判成"别人改的"
+            self._nodes_rev = self.queue.nodes_rev()
         return ref
 
     def remove_node(self, node_id, persist=True):
@@ -316,6 +323,8 @@ class Hub(object):
         self.registry.remove(node_id)
         if persist:
             self.queue.delete_node(node_id)
+            self._persisted.discard(node_id)
+            self._nodes_rev = self.queue.nodes_rev()
         return ref is not None
 
     def _load_nodes(self):
@@ -324,7 +333,41 @@ class Hub(object):
             ref = NodeRef(row["node_id"], row["url"], row["token"],
                           row["tags"], row["weight"])
             self._refs[row["node_id"]] = ref
+            self._persisted.add(row["node_id"])
+        self._nodes_rev = self.queue.nodes_rev()
         return len(self._refs)
+
+    def reload_nodes_if_changed(self):
+        """节点表热加载：别的进程 `mesh nodes add/rm` 之后不用重启控制面。
+
+        每轮 tick 先看一眼变更签名（一条轻查询），没变就到此为止。变了才重读
+        整表合并：库里有的按库里为准（地址/口令换了就当新接入，失败计数清零），
+        库里没了的只删"本来就来自库里"的 —— `persist=False` 的临时节点不在
+        库里，不能被顺手冲掉。
+        """
+        rev = self.queue.nodes_rev()
+        if rev == self._nodes_rev:
+            return False
+        self._nodes_rev = rev
+        rows = self.queue.load_nodes()
+        seen = set()
+        with self._lock:
+            for row in rows:
+                seen.add(row["node_id"])
+                ref = self._refs.get(row["node_id"])
+                same = (ref is not None and ref.url == row["url"].rstrip("/")
+                        and ref.token == row["token"]
+                        and ref.tags == list(row["tags"])
+                        and ref.weight == float(row["weight"]))
+                if not same:
+                    self._refs[row["node_id"]] = NodeRef(
+                        row["node_id"], row["url"], row["token"],
+                        row["tags"], row["weight"])
+            for node_id in sorted(self._persisted - seen):
+                self._refs.pop(node_id, None)
+                self.registry.remove(node_id)
+            self._persisted = seen
+        return True
 
     def nodes(self):
         with self._lock:
@@ -394,6 +437,9 @@ class Hub(object):
     def tick(self, now=None):
         """跑一轮调度。返回这一轮发生了什么。"""
         now = now or time.time()
+        # 节点表热加载：别的进程 mesh nodes add/rm 之后不用重启控制面。
+        # 变更签名没动就是一条轻查询的开销。
+        self.reload_nodes_if_changed()
         report = {"reaped": [], "dispatched": [], "completed": [],
                   "failed": [], "unleased": [], "blocked": [], "nodes": {},
                   "standby": None}
@@ -648,6 +694,10 @@ class Hub(object):
         report["ratio"] = (round(1.0 - report["sent"] / float(report["size"]), 4)
                            if report["size"] else 0.0)
         report["ok"] = not report["errors"]
+        # 冲突文件（目标上被人改过的）单独列出来 —— overwrite 策略下也得看得见
+        report["conflicts"] = sorted({
+            f["path"] for t in report["targets"] for f in t["files"]
+            if f.get("conflict")})
         # 和补送表保持同一个形状：`mesh jobs --show` 一眼能看出"送到没有、还欠谁"
         report["pending"] = [t["to"] for t in report["targets"]
                              if not t["ok"] and t.get("retryable")]
@@ -664,7 +714,8 @@ class Hub(object):
         """
         entry = {"to": str(target), "node": target.node, "root": target.root,
                  "paths": list(target.paths), "files": [], "sent": 0, "size": 0,
-                 "errors": [], "ok": True, "skipped": "", "retryable": True}
+                 "errors": [], "ok": True, "skipped": "", "retryable": True,
+                 "on_conflict": target.on_conflict}
 
         if target.node == src_node and target.root == src_root:
             # 自己推给自己没有意义，但也别报错 —— 计划里写全量的时候很常见
@@ -706,15 +757,30 @@ class Hub(object):
                 rel = _rel_safe(raw)
                 if not target.accepts(rel):
                     continue
+                # 删之前也查基线：目标上这份要是被人改过，skip/fail 策略下
+                # 就不能删 —— 覆盖能毁掉别人的改动，删除更能。
+                st = client.stat("mesh://%s/%s/%s" % (target.node, target.root, rel),
+                                 sha=True)
+                conflict = self._conflict_reason(target, rel, st)
+                if conflict and target.on_conflict == "skip":
+                    entry["files"].append({"path": rel, "mode": "kept",
+                                           "sent": 0, "size": 0,
+                                           "conflict": conflict})
+                    continue
+                if conflict and target.on_conflict == "fail":
+                    raise HubError("%s：%s（on_conflict=fail，不删除）"
+                                   % (rel, conflict))
                 res = client.rm("mesh://%s/%s/%s" % (target.node, target.root, rel))
+                self.queue.del_baseline(target.node, target.root, rel)
+                entry["files"].append({"path": rel, "mode":
+                                       "delete" if (res or {}).get("removed") else "absent",
+                                       "sent": 0, "size": 0,
+                                       **({"conflict": conflict} if conflict else {})})
             except (wire.WireError, OSError, HubError) as exc:
                 entry["errors"].append("%s：%s" % (raw, exc))
                 if not _retryable(exc):
                     entry["retryable"] = False
                 continue
-            entry["files"].append({"path": rel, "mode":
-                                   "delete" if (res or {}).get("removed") else "absent",
-                                   "sent": 0, "size": 0})
 
         entry["ok"] = not entry["errors"]
         if entry["ok"]:
@@ -726,6 +792,10 @@ class Hub(object):
 
         目标节点"已经是这一版"时直接跳过 —— 重推、多目标、幂等重放都会撞上
         这种情况，每次真的走一遍差分纯属浪费。
+
+        推之前先查基线：目标上那份要是**不是我们上次分发的那份**（被人改过、
+        或者压根不是我们放的），就按 ``on_conflict`` 策略走 —— 默认照推但把
+        冲突报出来，``skip`` 不碰它，``fail`` 报错等人处理。
         """
         tgt_addr = "mesh://%s/%s/%s" % (target.node, target.root, source.rel)
         src_sha, src_size = source.sha_size()
@@ -735,7 +805,16 @@ class Hub(object):
 
         st = client.stat(tgt_addr, sha=True)
         if st.get("exists") and src_sha and str(st.get("sha") or "") == src_sha:
+            # 目标上已经是这一版了；顺手把基线补上（升级后第一次重推会走这里）
+            self.queue.set_baseline(target.node, target.root, source.rel, src_sha)
             return {"path": source.rel, "mode": "same", "sent": 0, "size": src_size}
+
+        conflict = self._conflict_reason(target, source.rel, st)
+        if conflict and target.on_conflict == "skip":
+            return {"path": source.rel, "mode": "kept", "sent": 0,
+                    "size": src_size, "conflict": conflict}
+        if conflict and target.on_conflict == "fail":
+            raise HubError("%s：%s（on_conflict=fail，不覆盖）" % (source.rel, conflict))
 
         old_size = int(st.get("size") or 0) if st.get("exists") else 0
         if old_size > 0 and src_size:
@@ -751,23 +830,48 @@ class Hub(object):
                 new_size = int((packed or {}).get("new_size") or 0) or src_size
                 if up + down < new_size:
                     client.apply_delta(tgt_addr, old_sha, block, packed)
+                    self.queue.set_baseline(target.node, target.root,
+                                            source.rel, src_sha)
                     return {"path": source.rel, "mode": "delta",
                             "sent": up + down, "size": new_size,
-                            "sent_up": up, "sent_down": down}
+                            "sent_up": up, "sent_down": down,
+                            **({"conflict": conflict} if conflict else {})}
 
         data = source.read()
         if src_size and len(data) != src_size:
             raise HubError("源文件在读的过程中变了（%d → %d 字节）"
                            % (src_size, len(data)))
         res = client.write(tgt_addr, data)
+        self.queue.set_baseline(target.node, target.root, source.rel, src_sha)
         return {"path": source.rel, "mode": "full", "sent": len(data),
                 "size": len(data), "sent_up": 0, "sent_down": len(data),
-                "sha": (res or {}).get("sha", "")}
+                "sha": (res or {}).get("sha", ""),
+                **({"conflict": conflict} if conflict else {})}
 
-    def sync_job(self, job_id, targets=None):
+    def _conflict_reason(self, target, rel, st):
+        """目标上这份内容不是我们上次分发的那份 → 返回原因；是我们的/目标没有 → 空串。
+
+        判据是基线表（每次成功推送记下的 sha）：目标现存内容 ≠ 基线 = 分发之后
+        有人动过；目标有内容但没基线 = 这文件不是我们放的。两种都不该在
+        ``skip``/``fail`` 策略下被无条件覆盖。
+        """
+        if not st.get("exists"):
+            return ""
+        tgt_sha = str(st.get("sha") or "")
+        if not tgt_sha:
+            return ""          # 拿不到内容哈希就没法判断，按旧行为走
+        base = self.queue.get_baseline(target.node, target.root, rel)
+        if not base:
+            return "目标上有我们从没分发过的同名文件"
+        if base != tgt_sha:
+            return "目标上的文件在上次分发之后被人改过"
+        return ""
+
+    def sync_job(self, job_id, targets=None, on_conflict=None):
         """重推一条**已完成**作业的产物（当时目标离线、或者想再发一遍）。
 
         源就是上次收产物时记下的节点/root；镜像在就直接用镜像，不在就回源节点要。
+        ``on_conflict`` 给了就临时覆盖所有目标的冲突策略（``mesh sync --on-conflict``）。
         """
         job = self.queue.get(job_id)
         if job is None:
@@ -784,6 +888,8 @@ class Hub(object):
             job.sync = [task.SyncTarget.from_any(t).to_dict() for t in targets]
         if not job.sync:
             raise HubError("作业 %s 没有分发目标（计划里加 sync）" % job_id)
+        if on_conflict:
+            job.sync = [dict(t, on_conflict=on_conflict) for t in job.sync]
 
         report = self.push(job, src_node, src_root,
                            {"changed": result.get("changed") or [],
@@ -809,7 +915,8 @@ class Hub(object):
         self.queue.record_delivery(
             _delivery_id(job.id, entry["to"]), job.id, job.project, entry["to"],
             entry["node"], entry["root"], entry["paths"], state,
-            error="；".join(entry["errors"][:3]), attempts=attempts, next_at=next_at)
+            error="；".join(entry["errors"][:3]), attempts=attempts, next_at=next_at,
+            on_conflict=entry.get("on_conflict") or "overwrite")
 
     def retry_deliveries(self, now=None):
         """补送到点的目标。返回这一轮试了哪些、结果如何。
@@ -847,7 +954,9 @@ class Hub(object):
         if not src_node or not src_root:
             return give_up("作业结果里没记下源节点/root")
 
-        target = task.SyncTarget.from_any({"to": row["to"], "paths": row["paths"]})
+        target = task.SyncTarget.from_any({"to": row["to"], "paths": row["paths"],
+                                          "on_conflict": row.get("on_conflict")
+                                          or "overwrite"})
         entry = self._push_to(src_node, src_root, target,
                               sorted(result.get("changed") or []),
                               sorted(result.get("deleted") or []))

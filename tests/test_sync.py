@@ -972,5 +972,202 @@ class TestDeliveriesCli(SyncBase):
         self.assertIn("待补送 1", out)
 
 
+# --------------------------------------------------------------------------
+# 分发一致性：目标上的文件不是我们上次分发的那份（被人改过）
+# --------------------------------------------------------------------------
+class TestConflictCheck(SyncBase):
+    def sha(self, path):
+        import hashlib
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def overwrite_dst(self, text="别人改的版本"):
+        with open(self.dst(), "w") as f:
+            f.write(text)
+
+    def test_baseline_recorded_after_push(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=["mesh://笔记本/work"])])
+        self.assertEqual(h.queue.get_baseline("笔记本", "work", "doc.txt"),
+                         self.sha(self.dst()), "推完要记下目标上应该是什么")
+
+    def test_baseline_cleared_after_delete(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=["mesh://笔记本/work"])])
+        job = self.job(h)
+        h.push(job, "手机", "work", {"changed": [], "deleted": ["doc.txt"]})
+        self.assertFalse(os.path.exists(self.dst()))
+        self.assertEqual(h.queue.get_baseline("笔记本", "work", "doc.txt"), "",
+                         "删掉了就不该再留基线")
+
+    def test_changed_target_is_reported_but_overwritten_by_default(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=["mesh://笔记本/work"])])
+        self.overwrite_dst()
+        report = h.sync_job("t1")
+        self.assertEqual(report["conflicts"], ["doc.txt"],
+                         "默认照推，但要把冲突报出来")
+        self.assertTrue(report["targets"][0]["files"][0].get("conflict"))
+        self.assertEqual(self.read(self.dst()),
+                         self.read(os.path.join(self.src_dir, "doc.txt")),
+                         "overwrite 策略：源为准")
+
+    def test_skip_keeps_target_edit(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "skip"}])])
+        self.overwrite_dst()
+        report = h.sync_job("t1")
+        files = report["targets"][0]["files"]
+        self.assertEqual([f["mode"] for f in files], ["kept"],
+                         "别人改过的文件不碰")
+        self.assertEqual(self.read(self.dst()), "别人改的版本")
+        self.assertEqual(report["conflicts"], ["doc.txt"])
+
+    def test_fail_refuses_and_reports(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "fail"}])])
+        self.overwrite_dst()
+        report = h.sync_job("t1")
+        self.assertFalse(report["ok"])
+        self.assertIn("被人改过", report["errors"][0])
+        self.assertFalse(report["targets"][0]["retryable"],
+                         "冲突不是重试能解决的，别扇网卡")
+        self.assertEqual(self.read(self.dst()), "别人改的版本",
+                         "fail 策略：一根手指都不动")
+
+    def test_file_we_never_distributed_is_also_a_conflict(self):
+        # 目标上先放一个我们从没分发过的同名文件
+        with open(self.dst(), "w") as f:
+            f.write("别人放的")
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "skip"}])])
+        report = h.sync_job("t1")
+        self.assertEqual([f["mode"] for f in report["targets"][0]["files"]],
+                         ["kept"], "没基线 = 不是我们放的，skip 策略下不碰")
+        self.assertEqual(self.read(self.dst()), "别人放的")
+        self.assertIn("从没分发过",
+                      report["targets"][0]["files"][0]["conflict"])
+
+    def test_identical_content_is_not_a_conflict(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "fail"}])])
+        report = h.sync_job("t1")            # 目标上已经是这一版
+        self.assertEqual([f["mode"] for f in report["targets"][0]["files"]],
+                         ["same"])
+        self.assertEqual(report["conflicts"], [])
+
+    def test_delete_respects_skip(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "skip"}])])
+        self.overwrite_dst()                 # 目标上的文件被人改了
+        job = self.job(h)
+        report = h.push(job, "手机", "work",
+                        {"changed": [], "deleted": ["doc.txt"]})
+        self.assertTrue(os.path.exists(self.dst()),
+                        "别人改过的文件连删除都要挡")
+        self.assertEqual(report["targets"][0]["files"][0]["mode"], "kept")
+
+    def test_delete_of_our_own_file_still_works(self):
+        h = self.setup_pair()
+        self.submit(h, [self.task(sync=[{"to": "mesh://笔记本/work",
+                                         "on_conflict": "fail"}])])
+        job = self.job(h)
+        report = h.push(job, "手机", "work",
+                        {"changed": [], "deleted": ["doc.txt"]})
+        self.assertFalse(os.path.exists(self.dst()), "我们自己分发的当然能删")
+        self.assertEqual(report["targets"][0]["files"][0]["mode"], "delete")
+
+    def test_second_push_after_normal_push_is_not_a_conflict(self):
+        h = self.setup_pair()
+        self.chain(h, 2, sync=[{"to": "mesh://笔记本/work",
+                                "on_conflict": "fail"}])
+        report = self.job(h, "t2").result["sync"]
+        self.assertEqual(report["conflicts"], [],
+                         "上一次是自己推的，接着推不算冲突")
+        self.assertEqual([f["mode"] for f in report["targets"][0]["files"]],
+                         ["delta"])
+
+
+# --------------------------------------------------------------------------
+# 队列：基线表与补送/节点表新列
+# --------------------------------------------------------------------------
+class TestBaselineQueue(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mesh-base-")
+        self.q = Q.Queue(os.path.join(self.tmp, "q.db"))
+
+    def tearDown(self):
+        self.q.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_set_get_replace(self):
+        self.assertEqual(self.q.get_baseline("n", "work", "a.txt"), "")
+        self.q.set_baseline("n", "work", "a.txt", "sha1")
+        self.assertEqual(self.q.get_baseline("n", "work", "a.txt"), "sha1")
+        self.q.set_baseline("n", "work", "a.txt", "sha2")
+        self.assertEqual(self.q.get_baseline("n", "work", "a.txt"), "sha2")
+
+    def test_del_and_clear(self):
+        self.q.set_baseline("n", "work", "a.txt", "sha1")
+        self.q.set_baseline("n", "work", "b.txt", "sha2")
+        self.assertTrue(self.q.del_baseline("n", "work", "a.txt"))
+        self.assertFalse(self.q.del_baseline("n", "work", "a.txt"))
+        self.assertEqual(self.q.clear_baselines("n", "work"), 1)
+        self.assertEqual(self.q.get_baseline("n", "work", "b.txt"), "")
+
+    def test_roots_are_independent(self):
+        self.q.set_baseline("n", "work", "a.txt", "sha1")
+        self.q.set_baseline("n", "store", "a.txt", "sha2")
+        self.assertEqual(self.q.get_baseline("n", "work", "a.txt"), "sha1")
+        self.q.clear_baselines("n", "work")
+        self.assertEqual(self.q.get_baseline("n", "store", "a.txt"), "sha2")
+
+    def test_old_database_gains_new_columns(self):
+        """0.4 的库直接跑 0.5 不能炸：nodes/deliveries 都要补列。"""
+        self.q.close()
+        path = os.path.join(self.tmp, "old.db")
+        old = sqlite3.connect(path)
+        old.executescript("""
+            CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY, url TEXT NOT NULL,
+                token TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]',
+                weight REAL NOT NULL DEFAULT 1.0, added_at REAL NOT NULL
+            );
+            INSERT INTO nodes (node_id, url, added_at) VALUES ('n1', 'http://h:1', 1);
+            CREATE TABLE deliveries (
+                id TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL,
+                node TEXT NOT NULL, root TEXT NOT NULL,
+                paths_json TEXT NOT NULL DEFAULT '[]',
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            INSERT INTO deliveries (id, job_id, to_addr, node, root, created_at, updated_at)
+            VALUES ('old', 't', 'mesh://n/work', 'n', 'work', 1, 1);
+        """)
+        old.commit()
+        old.close()
+
+        self.q = Q.Queue(path)
+        self.assertEqual(self.q.load_nodes()[0]["node_id"], "n1",
+                         "老节点不能因为补列丢掉")
+        self.assertEqual(self.q.nodes_rev(), (1, 0))
+        self.q.save_node("n1", "http://h:2")
+        self.assertEqual(self.q.load_nodes()[0]["url"], "http://h:2")
+        rows = self.q.deliveries()
+        self.assertEqual(rows[0]["on_conflict"], "overwrite")
+        self.q.record_delivery("old", "t", "p", "mesh://n/work", "n", "work",
+                               state=Q.DELIVERY_DONE, on_conflict="skip")
+        self.assertEqual(self.q.deliveries()[0]["on_conflict"], "skip")
+
+
 if __name__ == "__main__":
     unittest.main()

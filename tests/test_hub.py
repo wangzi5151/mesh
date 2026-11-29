@@ -152,6 +152,97 @@ class TestNodeManagement(HubBase):
 
 
 # --------------------------------------------------------------------------
+# 节点表热加载：别的进程 mesh nodes add/rm 不用重启控制面
+# --------------------------------------------------------------------------
+class TestNodeHotReload(HubBase):
+    def outside(self):
+        """模拟另一个进程直接操作同一份库（`mesh nodes add` 就是这么干的）。"""
+        return Q.Queue(self.db)
+
+    def test_added_from_another_process_is_picked_up(self):
+        h = self.hub()
+        q = self.outside()
+        try:
+            q.save_node("手机", "http://h:1", "tok", ["llm"], 2.0)
+        finally:
+            q.close()
+        self.assertTrue(h.reload_nodes_if_changed())
+        rows = {n["node_id"]: n for n in h.nodes()}
+        self.assertIn("手机", rows)
+        self.assertEqual(rows["手机"]["url"], "http://h:1")
+        self.assertEqual(h.client_for("手机").token, "tok")
+
+    def test_tick_picks_it_up_automatically(self):
+        h = self.hub()
+        q = self.outside()
+        try:
+            q.save_node("手机", "http://h:1")
+        finally:
+            q.close()
+        h.tick()
+        self.assertEqual([n["node_id"] for n in h.nodes()], ["手机"],
+                         "不用重启也不用手工 reload")
+
+    def test_changed_url_is_picked_up(self):
+        h = self.hub()
+        h.add_node("n1", "http://old")
+        q = self.outside()
+        try:
+            q.save_node("n1", "http://new", "t2")
+        finally:
+            q.close()
+        h.reload_nodes_if_changed()
+        self.assertEqual(h.client_for("n1").base_url, "http://new")
+
+    def test_removed_from_another_process_disappears(self):
+        h = self.hub()
+        h.add_node("n1", "http://h:1")
+        h.add_node("n2", "http://h:2")
+        q = self.outside()
+        try:
+            q.delete_node("n1")
+        finally:
+            q.close()
+        self.assertTrue(h.reload_nodes_if_changed())
+        self.assertEqual([n["node_id"] for n in h.nodes()], ["n2"])
+
+    def test_temp_node_survives_reload(self):
+        """persist=False 的节点不在库里，热加载不能把它当"库里没了"删掉。"""
+        h = self.hub()
+        h.add_node("temp", "http://h:1", persist=False)
+        q = self.outside()
+        try:
+            q.save_node("real", "http://h:2")
+        finally:
+            q.close()
+        h.reload_nodes_if_changed()
+        self.assertEqual(sorted(n["node_id"] for n in h.nodes()),
+                         ["real", "temp"])
+
+    def test_no_change_is_cheap_noop(self):
+        h = self.hub()
+        h.add_node("n1", "http://h:1")
+        self.assertFalse(h.reload_nodes_if_changed(), "没变就别动")
+        self.assertEqual([n["node_id"] for n in h.nodes()], ["n1"])
+
+    def test_failure_counters_survive_reload(self):
+        """没变的节点保留原对象 —— 失败计数不该被热加载清零。"""
+        h = self.hub()
+        ref = h.add_node("n1", "http://h:1")
+        ref.failures = 3
+        ref.last_error = "连不上"
+        q = self.outside()
+        try:
+            q.save_node("n2", "http://h:2")     # 变了，但 n1 没变
+        finally:
+            q.close()
+        h.reload_nodes_if_changed()
+        again = [n for n in h.nodes() if n["node_id"] == "n1"][0]
+        self.assertEqual(again["failures"], 3)
+        self.assertEqual(again["last_error"], "连不上")
+
+
+# --------------------------------------------------------------------------
 # 提交
 # --------------------------------------------------------------------------
 class TestSubmit(HubBase):

@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     token     TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
     weight    REAL NOT NULL DEFAULT 1.0,
-    added_at  REAL NOT NULL
+    added_at  REAL NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0
 );
 
 -- 令牌：只存 sha256，明文不落库
@@ -173,12 +174,25 @@ CREATE TABLE IF NOT EXISTS deliveries (
     attempts    INTEGER NOT NULL DEFAULT 0,
     next_at     REAL NOT NULL DEFAULT 0,
     last_error  TEXT NOT NULL DEFAULT '',
+    on_conflict TEXT NOT NULL DEFAULT 'overwrite',
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(state, next_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_job ON deliveries(job_id);
+
+-- 分发基线：上一次成功推到 (node, root, path) 的内容哈希。
+-- 推送前拿它判断"目标上的文件是不是被人改过"——不是我们上次写的那份，
+-- 就不能无条件覆盖，得按目标的 on_conflict 策略走。
+CREATE TABLE IF NOT EXISTS baselines (
+    node       TEXT NOT NULL,
+    root       TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    sha        TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (node, root, path)
+);
 """
 
 
@@ -342,6 +356,14 @@ class Queue(object):
             if "sync_json" not in cols:
                 self._db.execute(
                     "ALTER TABLE jobs ADD COLUMN sync_json TEXT NOT NULL DEFAULT '[]'")
+            node_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(nodes)")}
+            if "updated_at" not in node_cols:
+                self._db.execute(
+                    "ALTER TABLE nodes ADD COLUMN updated_at REAL NOT NULL DEFAULT 0")
+            del_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(deliveries)")}
+            if "on_conflict" not in del_cols:
+                self._db.execute(
+                    "ALTER TABLE deliveries ADD COLUMN on_conflict TEXT NOT NULL DEFAULT 'overwrite'")
         return True
 
     def close(self):
@@ -778,14 +800,15 @@ class Queue(object):
         now = time.time()
         with self._lock:
             self._db.execute(
-                """INSERT INTO nodes (node_id, url, token, tags_json, weight, added_at)
-                   VALUES (?,?,?,?,?,?)
+                """INSERT INTO nodes (node_id, url, token, tags_json, weight, added_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?)
                    ON CONFLICT(node_id) DO UPDATE SET
                        url=excluded.url, token=excluded.token,
-                       tags_json=excluded.tags_json, weight=excluded.weight""",
+                       tags_json=excluded.tags_json, weight=excluded.weight,
+                       updated_at=excluded.updated_at""",
                 (node_id, url, token or "",
                  json.dumps(list(tags or []), ensure_ascii=False),
-                 float(weight), now))
+                 float(weight), now, now))
 
     def load_nodes(self):
         with self._lock:
@@ -800,6 +823,19 @@ class Queue(object):
         with self._lock:
             cur = self._db.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
             return cur.rowcount > 0
+
+    def nodes_rev(self):
+        """节点表的变更签名（条数 + 最近更新时间）。
+
+        控制面每轮 tick 拿它和缓存比一下，变了才重读整表 —— 大多数轮次
+        只是这一条轻查询的开销。删除也会改变条数，所以单看 max(updated_at)
+        不够；两条合起来既能抓新增/更新，也能抓删除。
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS mx FROM nodes"
+            ).fetchone()
+        return (row["cnt"], row["mx"])
 
     def clear_nodes(self):
         with self._lock:
@@ -847,7 +883,7 @@ class Queue(object):
     # ------------------------------------------------------------------
     def record_delivery(self, delivery_id, job_id, project, to_addr, node, root,
                         paths=None, state=DELIVERY_PENDING, error="",
-                        attempts=0, next_at=0.0, now=None):
+                        attempts=0, next_at=0.0, on_conflict="overwrite", now=None):
         """记下一个"作业已 done、产物送没送到"的行。同一个 id 重复写就更新。
 
         写入即覆盖：重推（``mesh sync``）会把 attempts 和 next_at 一起清掉，
@@ -858,16 +894,19 @@ class Queue(object):
             self._db.execute(
                 """INSERT INTO deliveries (
                        id, job_id, project, to_addr, node, root, paths_json,
-                       state, attempts, next_at, last_error, created_at, updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       state, attempts, next_at, last_error, on_conflict,
+                       created_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET
                        to_addr=excluded.to_addr, node=excluded.node, root=excluded.root,
                        paths_json=excluded.paths_json, state=excluded.state,
                        attempts=excluded.attempts, next_at=excluded.next_at,
-                       last_error=excluded.last_error, updated_at=excluded.updated_at""",
+                       last_error=excluded.last_error, on_conflict=excluded.on_conflict,
+                       updated_at=excluded.updated_at""",
                 (delivery_id, job_id, project or "", to_addr, node, root,
                  json.dumps(list(paths or []), ensure_ascii=False), state,
-                 int(attempts), float(next_at), error or "", now, now))
+                 int(attempts), float(next_at), error or "",
+                 on_conflict or "overwrite", now, now))
         return delivery_id
 
     def due_deliveries(self, now=None, limit=10):
@@ -933,9 +972,48 @@ class Queue(object):
             "to": row["to_addr"], "node": row["node"], "root": row["root"],
             "paths": _loads(row["paths_json"], []), "state": row["state"],
             "attempts": row["attempts"], "next_at": row["next_at"],
-            "error": row["last_error"], "created_at": row["created_at"],
+            "error": row["last_error"],
+            "on_conflict": row["on_conflict"] or "overwrite",
+            "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    # ------------------------------------------------------------------
+    # 分发基线：上次成功推到目标的内容（用来发现"目标上的文件被人改过"）
+    # ------------------------------------------------------------------
+    def set_baseline(self, node, root, path, sha, now=None):
+        """记录一次成功推送之后目标上应该是什么内容。"""
+        now = now or time.time()
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO baselines (node, root, path, sha, updated_at)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(node, root, path) DO UPDATE SET
+                       sha=excluded.sha, updated_at=excluded.updated_at""",
+                (node, root, path, sha or "", now))
+        return sha or ""
+
+    def get_baseline(self, node, root, path):
+        """上次推过去的内容 sha；没有记录返回空串。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT sha FROM baselines WHERE node=? AND root=? AND path=?",
+                (node, root, path)).fetchone()
+        return (row["sha"] if row else "") or ""
+
+    def del_baseline(self, node, root, path):
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM baselines WHERE node=? AND root=? AND path=?",
+                (node, root, path))
+        return cur.rowcount > 0
+
+    def clear_baselines(self, node, root):
+        """目标整个 root 的基线都不要了（比如换了一台机器复用同一个名字）。"""
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM baselines WHERE node=? AND root=?", (node, root))
+        return cur.rowcount
 
     # ------------------------------------------------------------------
     # 查询帮助函数

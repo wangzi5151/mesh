@@ -592,7 +592,8 @@ def cmd_sync(args):
         failed = 0
         for job_id in args.job_id:
             try:
-                report = hub.sync_job(job_id, targets=args.to)
+                report = hub.sync_job(job_id, targets=args.to,
+                                      on_conflict=getattr(args, "on_conflict", None))
             except hub_mod.HubError as exc:
                 _out("%s：%s" % (job_id, exc))
                 failed += 1
@@ -621,6 +622,8 @@ def cmd_sync(args):
                 _out(table(rows, ["目标", "文件", "传输", "大小", "省", "状态"]))
             for err in report["errors"]:
                 _out("  失败  %s" % err)
+            for rel in (report.get("conflicts") or []):
+                _out("  冲突  %s（目标上那份不是我们分发的）" % rel)
             if not report["ok"]:
                 failed += 1
         return EXIT_OK if failed == 0 else 1
@@ -631,7 +634,7 @@ def cmd_sync(args):
 def _count_modes(modes):
     """``{'delta': 2, 'same': 1}`` → ``差分 2 / 相同 1``。"""
     labels = {"delta": "差分", "full": "整取", "same": "相同",
-              "delete": "删除", "absent": "已无"}
+              "delete": "删除", "absent": "已无", "kept": "保留"}
     total = sum(modes.values())
     if not total:
         return "-"
@@ -951,6 +954,9 @@ def build_parser():
                    help="产物镜像目录（有就直接用本地的，省一趟源节点往返）")
     p.add_argument("--to", action="append", metavar="ADDR",
                    help="临时指定目标（mesh://节点/root），可重复；不给就用计划里的")
+    p.add_argument("--on-conflict", choices=["overwrite", "skip", "fail"],
+                   help="目标上的文件被人改过时怎么办（覆盖/跳过/报错），"
+                        "不给就用计划里目标自己的策略")
     p.add_argument("--tls-ca", metavar="FILE", help="连节点时用来校验的 CA")
     p.add_argument("--tls-insecure", action="store_true", help="连节点时不校验证书")
     p.add_argument("--json", action="store_true")
