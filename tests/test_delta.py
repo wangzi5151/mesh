@@ -313,12 +313,16 @@ class TestStreaming(unittest.TestCase):
         return path
 
     def _write_chunks(self, name, n_mb, seed):
-        """按 1MB 一块写文件，不在内存里攒整个文件。"""
+        """按 1MB 一块写文件，不在内存里攒整个文件。
+
+        不用 ``Random.randbytes``（3.9 才有，CI 还要跑 3.8），
+        ``getrandbits`` 从 3.8 起就能用，速度也一样快。
+        """
         rnd = random.Random(seed)
         path = os.path.join(self.tmp, name)
         with open(path, "wb") as f:
             for _ in range(n_mb):
-                f.write(rnd.randbytes(1 << 20))
+                f.write(rnd.getrandbits(8 << 20).to_bytes(1 << 20, "little"))
         return path
 
     def test_signature_file_matches_in_memory(self):
@@ -369,7 +373,8 @@ class TestStreaming(unittest.TestCase):
             # 前 10MB 原样
             dst.write(src.read(10 << 20))
             src.read(200 << 10)                       # 旧文件里这 200KB 被换掉
-            dst.write(rnd.randbytes(200 << 10))       # 换成新的随机内容
+            # 换成新的随机内容（getrandbits，3.8 也能用）
+            dst.write(rnd.getrandbits(200 << 13).to_bytes(200 << 10, "little"))
             shutil.copyfileobj(src, dst)              # 剩下原样
             dst.seek(0, os.SEEK_END)
             with open(a, "rb") as src2:               # 再追加旧文件头 2MB
