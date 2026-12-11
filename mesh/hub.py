@@ -966,6 +966,15 @@ class Hub(object):
             error="；".join(entry["errors"][:3]), attempts=attempts, next_at=next_at,
             on_conflict=entry.get("on_conflict") or "overwrite")
 
+    def rescue_failed_deliveries(self, now=None):
+        """隔夜兜底：把 failed 的补送行翻回 pending，再试一轮。
+
+        场景：目标节点整晚没开机，补送试够次数进了 failed；早上节点回来了，
+        不该还要人敲一次命令。hub 启动时调一次，``mesh sync --all-pending``
+        随时可以手动调。返回翻回来的行数。
+        """
+        return self.queue.requeue_failed_deliveries(now=now)
+
     def retry_deliveries(self, now=None):
         """补送到点的目标。返回这一轮试了哪些、结果如何。
 

@@ -5,8 +5,9 @@
 一台控制面后面通常有好几个项目（写作、代码、孩子作业），每个项目该有自己的一把钥匙：
 给孩子作业那把钥匙不该能提交改代码仓库的作业，也不该能取消别人的作业。
 
-所以令牌是 **令牌 → (项目, 权限集)** 的映射，不是全局开关。
+所以令牌是 **令牌 → (项目, 权限集, 过期时间)** 的映射，不是全局开关。
 数据库里只存 sha256，明文只在你创建它的那一秒出现过。
+过期时间可以不设（默认永不过期）；设了之后过期令牌直接 401，泄露了也不会一直有效。
 
 权限
 ----
@@ -64,17 +65,31 @@ def new_token(nbytes=24):
 
 
 class Grant(object):
-    """一份授权：谁（hash）、能对哪个项目、做什么。"""
+    """一份授权：谁（hash）、能对哪个项目、做什么、到什么时候过期。
 
-    __slots__ = ("token_hash", "project", "perms", "label")
+    ``expires_at`` 是过期时刻（epoch 秒），None 表示永不过期。
+    """
 
-    def __init__(self, token_hash, project=ANY_PROJECT, perms=(), label=""):
+    __slots__ = ("token_hash", "project", "perms", "label", "expires_at")
+
+    def __init__(self, token_hash, project=ANY_PROJECT, perms=(), label="",
+                 expires_at=None):
         self.token_hash = token_hash
         self.project = project or ANY_PROJECT
         self.perms = normalize(perms)
         self.label = label or ""
+        self.expires_at = float(expires_at) if expires_at else None
+
+    def expired(self, now=None):
+        """过期了吗。None 表示永不过期，永远返回 False。"""
+        if self.expires_at is None:
+            return False
+        import time
+        return (now if now is not None else time.time()) >= self.expires_at
 
     def allows(self, action, project=None):
+        if self.expired():
+            return False
         if action not in self.perms:
             return False
         if self.project == ANY_PROJECT:
@@ -83,7 +98,8 @@ class Grant(object):
 
     def to_dict(self):
         return {"token_hash": self.token_hash, "project": self.project,
-                "perms": sorted(self.perms), "label": self.label}
+                "perms": sorted(self.perms), "label": self.label,
+                "expires_at": self.expires_at}
 
     def __repr__(self):
         return "Grant(%s, project=%r, perms=%s)" % (
@@ -112,13 +128,14 @@ class Auth(object):
     @classmethod
     def from_store(cls, store, admin_tokens=()):
         """从队列库里的 tokens 表读出来。"""
-        grants = [Grant(row["token_hash"], row["project"], row["perms"], row["label"])
+        grants = [Grant(row["token_hash"], row["project"], row["perms"], row["label"],
+                        row.get("expires_at"))
                   for row in store.load_tokens()]
         return cls(grants, admin_tokens)
 
-    def add(self, token, perms, project=ANY_PROJECT, label=""):
+    def add(self, token, perms, project=ANY_PROJECT, label="", expires_at=None):
         """把一把明文令牌加进来（调用方负责同时写进库里）。"""
-        grant = Grant(hash_token(token), project, perms, label)
+        grant = Grant(hash_token(token), project, perms, label, expires_at)
         self.grants[grant.token_hash] = grant
         self.enabled = True
         return grant
@@ -139,6 +156,8 @@ class Auth(object):
         grant = self.grants.get(digest)
         if grant is None:
             return False, "令牌无效"
+        if grant.expired():
+            return False, "令牌已过期"
         if not grant.allows(action, project):
             if action not in grant.perms:
                 return False, "令牌没有 %s 权限" % action

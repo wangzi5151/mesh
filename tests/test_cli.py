@@ -444,6 +444,24 @@ class TestTokenCommand(Base):
         self.assertEqual(code, 2)
         self.assertIn("未知权限", err)
 
+    def test_add_with_expires_shows_date(self):
+        import time
+        code, out, _err = run(["token", "add", "--db", self.db, "--label", "临时的",
+                               "--expires", "30d"])
+        self.assertEqual(code, 0)
+        self.assertIn("过期", out)
+        code, out, _err = run(["token", "ls", "--db", self.db, "--json"])
+        row = json.loads(out)[0]
+        self.assertGreater(row["expires_at"], time.time())
+        self.assertLess(row["expires_at"], time.time() + 31 * 86400)
+        code, out, _err = run(["token", "ls", "--db", self.db])
+        self.assertIn("20", out)  # 日期里总有年份
+
+    def test_add_rejects_bad_expires(self):
+        code, _out, err = run(["token", "add", "--db", self.db, "--expires", "5x"])
+        self.assertEqual(code, 2)
+        self.assertIn("30d 或 12h", err)
+
     def test_default_perm_is_read(self):
         run(["token", "add", "--db", self.db, "--label", "x"])
         code, out, _err = run(["token", "ls", "--db", self.db, "--json"])
@@ -492,6 +510,16 @@ class TestNewFlags(Base):
         node = cli.build_node(args)
         self.assertFalse(node.rollback)
         self.assertEqual(node.backup_max_bytes, 8 << 20)
+
+    def test_node_accepts_backup_max_files(self):
+        args = cli.build_parser().parse_args(
+            ["node", "--id", "n1", "--root", "w=/tmp",
+             "--backup-max-files", "500"])
+        node = cli.build_node(args)
+        self.assertEqual(node.backup_max_files, 500)
+        args = cli.build_parser().parse_args(
+            ["node", "--id", "n1", "--root", "w=/tmp"])
+        self.assertEqual(cli.build_node(args).backup_max_files, 20000)
 
     def test_hub_accepts_mirror_and_tls(self):
         args = cli.build_parser().parse_args(

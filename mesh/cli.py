@@ -206,6 +206,7 @@ def build_node(args):
             exec_enabled=bool(args.exec), exec_allow_shell=bool(args.exec),
             rollback=not args.no_rollback,
             backup_max_bytes=int(args.backup_max_mb * (1 << 20)),
+            backup_max_files=args.backup_max_files,
         )
     except agent.AgentError as exc:
         raise CliError(str(exc))
@@ -289,6 +290,9 @@ def cmd_hub(args):
                 _out("  手机访问：%s/?token=%s" % (srv.url, args.token))
 
         _out("调度间隔 %.1fs，队列 %s" % (args.interval, os.path.abspath(args.db)))
+        rescued = hub.rescue_failed_deliveries()
+        if rescued:
+            _out("隔夜补送：%d 个失败目标重新排队，下一轮调度再试" % rescued)
         try:
             if args.once:
                 report = hub.tick()
@@ -591,6 +595,23 @@ def cmd_sync(args):
                       ca=getattr(args, "tls_ca", None),
                       tls_insecure=getattr(args, "tls_insecure", False))
     try:
+        if getattr(args, "all_pending", False):
+            rescued = hub.rescue_failed_deliveries()
+            retried = hub.retry_deliveries()
+            if args.json:
+                _out(json.dumps({"rescued": rescued, "retried": retried},
+                                ensure_ascii=False, indent=2))
+            else:
+                _out("重新排队 %d 个失败目标，这一轮试了 %d 个" % (rescued, len(retried)))
+                for r in retried:
+                    state = {"done": "已送达", "failed": "又失败了：%s" % (r.get("error") or ""),
+                             }.get(r["state"], r["state"])
+                    _out("  %s → %s" % (r["to"], state))
+            bad = [r for r in retried if r["state"] == "failed"]
+            return EXIT_OK if not bad else 1
+
+        if not args.job_id:
+            raise CliError("sync 要给作业 id，或者用 --all-pending 扫一遍失败的补送")
         failed = 0
         for job_id in args.job_id:
             try:
@@ -739,6 +760,34 @@ def cmd_nodes(args):
     return EXIT_OK
 
 
+def _parse_expires(text):
+    """``30d`` / ``12h`` → 过期时刻（epoch 秒）；空表示永不过期。"""
+    if not text:
+        return None
+    text = str(text).strip().lower()
+    if text in ("0", "never", "永不过期"):
+        return None
+    import re
+    m = re.fullmatch(r"(\d+)\s*([dh])", text)
+    if not m:
+        raise CliError("--expires 要写成 30d 或 12h，收到 %r" % text)
+    amount, unit = int(m.group(1)), m.group(2)
+    if amount <= 0:
+        raise CliError("--expires 必须大于 0，收到 %r" % text)
+    return time.time() + amount * (86400 if unit == "d" else 3600)
+
+
+def _expires_text(expires_at):
+    """过期时刻 → 人话：永不过期 / 2026-12-31 / 2026-01-01（已过期）。"""
+    if not expires_at:
+        return "永不过期"
+    import datetime
+    text = datetime.datetime.fromtimestamp(float(expires_at)).strftime("%Y-%m-%d")
+    if float(expires_at) <= time.time():
+        return text + "（已过期）"
+    return text
+
+
 def cmd_token(args):
     if args.action == "ls":
         queue = open_queue(args)
@@ -750,8 +799,9 @@ def cmd_token(args):
             _out(json.dumps(rows, ensure_ascii=False, indent=2))
         elif rows:
             _out(table([[r["label"] or "-", r["project"] or "（全部项目）",
-                         ",".join(r["perms"]), r["token_hash"][:12] + "…"] for r in rows],
-                       ["标签", "项目", "权限", "指纹"]))
+                         ",".join(r["perms"]), _expires_text(r.get("expires_at")),
+                         r["token_hash"][:12] + "…"] for r in rows],
+                       ["标签", "项目", "权限", "过期", "指纹"]))
         else:
             _out("还没有令牌 —— 控制面对同网段完全开放")
         return EXIT_OK
@@ -762,10 +812,12 @@ def cmd_token(args):
             auth_mod.normalize(perms)          # 早点炸，别等写进库才发现拼错
         except ValueError as exc:
             raise CliError(str(exc))
+        expires_at = _parse_expires(getattr(args, "expires", None))
         token = auth_mod.new_token()
         queue = open_queue(args, create=True)
         try:
-            queue.add_token(token, perms, args.project or "", args.label or "")
+            queue.add_token(token, perms, args.project or "", args.label or "",
+                            expires_at=expires_at)
         finally:
             queue.close()
         _out("已创建令牌（只显示这一次，记下来）：")
@@ -774,6 +826,7 @@ def cmd_token(args):
         _out("")
         _out("  项目  %s" % (args.project or "（全部项目）"))
         _out("  权限  %s" % ",".join(perms))
+        _out("  过期  %s" % _expires_text(expires_at))
         return EXIT_OK
 
     queue = open_queue(args)
@@ -869,6 +922,8 @@ def build_parser():
                    help="不做作业前备份（默认开启：越界改动会被还原）")
     p.add_argument("--backup-max-mb", type=float, default=64.0,
                    help="回滚备份的体积上限（MB，默认 64；超出只检测不撤销）")
+    p.add_argument("--backup-max-files", type=int, default=20000,
+                   help="回滚备份的文件数上限（默认 20000；超出只检测不撤销）")
     p.add_argument("--tls-cert", metavar="FILE", help="证书（和 --tls-key 成对）")
     p.add_argument("--tls-key", metavar="FILE", help="私钥")
     p.set_defaults(func=cmd_node)
@@ -958,7 +1013,9 @@ def build_parser():
 
     # -- sync
     p = sub.add_parser("sync", help="把已完成的作业产物重新推给目标节点")
-    p.add_argument("job_id", nargs="+")
+    p.add_argument("job_id", nargs="*", help="作业 id；--all-pending 时不用给")
+    p.add_argument("--all-pending", action="store_true",
+                   help="把所有失败的补送重新排队、立刻再试一轮（隔夜节点回来了用这个）")
     p.add_argument("--db", default="mesh.db")
     p.add_argument("--mirror", metavar="DIR",
                    help="产物镜像目录（有就直接用本地的，省一趟源节点往返）")
@@ -1002,6 +1059,8 @@ def build_parser():
                    help="权限，逗号分隔：read,submit,cancel,admin")
     p.add_argument("--project", default="", help="限制到某个项目（默认全部）")
     p.add_argument("--label", default="", help="备注名，删的时候好用")
+    p.add_argument("--expires", default="", metavar="30d",
+                   help="有效期，如 30d、12h；不给就永不过期")
     p.add_argument("--hash", default=None, help="按指纹删")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_token)

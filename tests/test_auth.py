@@ -75,6 +75,26 @@ class TestGrant(unittest.TestCase):
         self.assertEqual(payload["label"], "手机")
         self.assertEqual(payload["perms"], ["read"])
 
+    def test_expired_grant_denies_everything(self):
+        import time
+        grant = A.Grant(A.hash_token("t"), "", ["admin"],
+                        expires_at=time.time() - 1)
+        self.assertTrue(grant.expired())
+        for action in ("read", "submit", "cancel", "admin"):
+            self.assertFalse(grant.allows(action, "x"))
+
+    def test_unexpired_grant_still_works(self):
+        import time
+        grant = A.Grant(A.hash_token("t"), "", ["read"],
+                        expires_at=time.time() + 3600)
+        self.assertFalse(grant.expired())
+        self.assertTrue(grant.allows("read", "x"))
+
+    def test_no_expiry_means_never_expires(self):
+        grant = A.Grant(A.hash_token("t"), "", ["read"])
+        self.assertIsNone(grant.expires_at)
+        self.assertFalse(grant.expired())
+
 
 class TestAuth(unittest.TestCase):
     def test_disabled_lets_everyone_in(self):
@@ -179,6 +199,26 @@ class TestFromStore(unittest.TestCase):
 
     def test_empty_store_is_open(self):
         self.assertFalse(A.Auth.from_store(self.store).enabled)
+
+    def test_expired_token_from_store_is_rejected(self):
+        import time
+        self.store.add_token("old", ["read"], "", "旧的",
+                             expires_at=time.time() - 10)
+        auth = A.Auth.from_store(self.store)
+        self.assertTrue(auth.enabled)
+        allowed, why = auth.allow("old", "read", None)
+        self.assertFalse(allowed)
+        self.assertEqual(why, "令牌已过期")
+
+    def test_unexpired_token_from_store_survives_round_trip(self):
+        import time
+        self.store.add_token("fresh", ["read"], "", "新的",
+                             expires_at=time.time() + 3600)
+        rows = self.store.load_tokens()
+        self.assertEqual(len(rows), 1)
+        self.assertGreater(rows[0]["expires_at"], time.time())
+        auth = A.Auth.from_store(self.store)
+        self.assertTrue(auth.check("fresh", "read", None))
 
 
 if __name__ == "__main__":

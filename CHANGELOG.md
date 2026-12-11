@@ -2,6 +2,29 @@
 
 写这个文件的规则：**修掉的 bug 比新功能更值得记**。功能可以看 README，踩过的坑不看这个就忘了。
 
+## 0.5.4
+
+### 新增
+
+- **流式差分。** `mesh/delta.py` 新增 `block_signature_file` /
+  `diff_ops_with_sig_stream` / `diff_files_stream`；`diff_files` 在新文件超过
+  64MB 时自动走流式路径，不再报错。内存占用与文件大小无关（签名表除外）。
+  实话：这只解决了“算差分”这一步，单个文件 32MB 的分发上限还在（见 ROADMAP）。
+- **令牌加过期时间。** `mesh token add --expires 30d`（也支持 `12h`），过期令牌
+  直接 401；`mesh token ls` 显示过期时间。默认永不过期，保持兼容。
+- **隔夜节点兜底。** hub 启动时把 `failed` 的补送行翻回 `pending` 再试一轮；
+  `mesh sync --all-pending` 也可以随时手动触发。只翻状态、清 attempts，
+  不改退避规则，目标还是离线也不会死循环。
+- **回滚上限可配。** `mesh node --backup-max-files`（默认 20000；体积上限
+  `--backup-max-mb` 早就有了）。超限时结果里照样写明实际数值。
+
+### 工程
+
+- **补了 ROADMAP.md。** `delta.py` 两处写的“见 ROADMAP 的 P1”以前根本找不到
+  这个文件，现在有了。
+- **CI 跑端到端演示。** `ci.yml` 加一步 `python3 tools/demo.py`，
+  “从零搭网、推 DAG、收产物”这条链路终于有人在 CI 里验证了。
+
 ## 0.5.3
 
 ### 修掉的问题

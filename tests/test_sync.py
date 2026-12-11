@@ -774,6 +774,26 @@ class TestDeliveryRetry(SyncBase):
         row = h.queue.deliveries()[0]
         self.assertEqual((row["state"], row["attempts"]), (Q.DELIVERY_DONE, 2))
 
+    def test_rescue_brings_a_failed_delivery_back(self):
+        """隔夜场景：试够次数进了 failed，节点回来后 rescue 再试一轮就能送到。"""
+        h = self.offline_pair()
+        key = h.queue.deliveries()[0]["id"]
+        h.queue.update_delivery(key, state=Q.DELIVERY_FAILED, error="试够了",
+                                attempts=H.SYNC_MAX_ATTEMPTS, next_at=0.0)
+        self.assertEqual(h.retry_deliveries(now=time.time()), [],
+                         "进了 failed 就不该再被正常重试捞到")
+        self.assertEqual(h.rescue_failed_deliveries(), 1)
+        row = h.queue.deliveries()[0]
+        self.assertEqual((row["state"], row["attempts"]), (Q.DELIVERY_PENDING, 0))
+        h.add_node("笔记本", self.dst_srv.url)          # 目标回来了
+        out = h.retry_deliveries(now=time.time())
+        self.assertEqual([r["state"] for r in out], ["done"])
+        self.assertEqual(self.read(self.dst()), self.read(os.path.join(self.src_dir, "doc.txt")))
+
+    def test_rescue_nothing_when_no_failed(self):
+        h = self.offline_pair()
+        self.assertEqual(h.rescue_failed_deliveries(), 0)
+
     def test_result_is_rewritten_after_a_successful_retry(self):
         h = self.offline_pair()
         h.add_node("笔记本", self.dst_srv.url)

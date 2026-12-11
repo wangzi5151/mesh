@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     label      TEXT NOT NULL DEFAULT '',
     project    TEXT NOT NULL DEFAULT '',
     perms_json TEXT NOT NULL DEFAULT '[]',
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    expires_at REAL
 );
 
 -- 补送表：作业已经 done，但产物没送到某个目标节点。
@@ -364,6 +365,9 @@ class Queue(object):
             if "on_conflict" not in del_cols:
                 self._db.execute(
                     "ALTER TABLE deliveries ADD COLUMN on_conflict TEXT NOT NULL DEFAULT 'overwrite'")
+            tok_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(tokens)")}
+            if "expires_at" not in tok_cols:
+                self._db.execute("ALTER TABLE tokens ADD COLUMN expires_at REAL")
         return True
 
     def close(self):
@@ -845,17 +849,21 @@ class Queue(object):
     # ------------------------------------------------------------------
     # 令牌（只存哈希）
     # ------------------------------------------------------------------
-    def add_token(self, token, perms, project="", label=""):
+    def add_token(self, token, perms, project="", label="", expires_at=None):
+        """存一把令牌。``expires_at`` 是过期时刻（epoch 秒），None 表示永不过期。"""
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with self._lock:
             self._db.execute(
-                """INSERT INTO tokens (token_hash, label, project, perms_json, created_at)
-                   VALUES (?,?,?,?,?)
+                """INSERT INTO tokens (token_hash, label, project, perms_json, created_at,
+                                      expires_at)
+                   VALUES (?,?,?,?,?,?)
                    ON CONFLICT(token_hash) DO UPDATE SET
                        label=excluded.label, project=excluded.project,
-                       perms_json=excluded.perms_json""",
+                       perms_json=excluded.perms_json,
+                       expires_at=excluded.expires_at""",
                 (digest, label or "", project or "",
-                 json.dumps(sorted(set(perms or [])), ensure_ascii=False), time.time()))
+                 json.dumps(sorted(set(perms or [])), ensure_ascii=False), time.time(),
+                 float(expires_at) if expires_at else None))
         return digest
 
     def load_tokens(self):
@@ -865,6 +873,7 @@ class Queue(object):
         return [{
             "token_hash": r["token_hash"], "label": r["label"],
             "project": r["project"], "perms": _loads(r["perms_json"], []),
+            "expires_at": r["expires_at"],
         } for r in rows]
 
     def delete_token(self, label=None, token_hash=None):
@@ -935,6 +944,21 @@ class Queue(object):
             cur = self._db.execute(
                 "UPDATE deliveries SET %s WHERE id=?" % ", ".join(sets), args)
         return cur.rowcount > 0
+
+    def requeue_failed_deliveries(self, now=None):
+        """隔夜兜底：把所有 failed 的补送行翻回 pending，重新排队。
+
+        只翻状态、清 attempts 和 next_at，不动其它字段；下一轮 tick 就会按
+        正常流程重试、退避、最终再进 failed —— 目标还是离线也不会死循环。
+        返回翻回来的行数。
+        """
+        now = now or time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE deliveries SET state=?, attempts=0, next_at=?, "
+                "last_error='', updated_at=? WHERE state=?",
+                (DELIVERY_PENDING, float(now), now, DELIVERY_FAILED))
+        return cur.rowcount
 
     def deliveries(self, job_id=None, state=None, limit=None):
         sql = "SELECT * FROM deliveries WHERE 1=1"
