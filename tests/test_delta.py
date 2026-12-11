@@ -297,6 +297,91 @@ class TestFiles(unittest.TestCase):
             self.assertEqual(len(f.read()), 300)
 
 
+class TestStreaming(unittest.TestCase):
+    """流式差分：结果必须和内存版一字不差，大文件不再报错。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mesh-delta-stream-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _write_chunks(self, name, n_mb, seed):
+        """按 1MB 一块写文件，不在内存里攒整个文件。"""
+        rnd = random.Random(seed)
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            for _ in range(n_mb):
+                f.write(rnd.randbytes(1 << 20))
+        return path
+
+    def test_signature_file_matches_in_memory(self):
+        data = rand_bytes(100000, seed=60)
+        path = self._write("a.bin", data)
+        self.assertEqual(D.block_signature_file(path, 1024),
+                         D.block_signature(data, 1024))
+
+    def test_stream_ops_match_in_memory(self):
+        old = rand_bytes(50000, seed=61)
+        new = old[:20000] + rand_bytes(500, seed=62) + old[20000:]
+        a = self._write("a.bin", old)
+        b = self._write("b.bin", new)
+        sig = D.block_signature(old, 1024)
+        self.assertEqual(D.diff_ops_with_sig_stream(sig, b, 1024),
+                         D.diff_ops_with_sig(sig, new, 1024))
+
+    def test_stream_diff_files_matches(self):
+        old = rand_bytes(50000, seed=63)
+        new = old[:10000] + b"X" * 3000 + old[13000:]
+        a = self._write("a.bin", old)
+        b = self._write("b.bin", new)
+        d_stream = D.diff_files_stream(a, b, 1024)
+        d_mem = D.diff_files(a, b, 1024)
+        self.assertEqual(d_stream.ops, d_mem.ops)
+        self.assertEqual(d_stream.new_sha, d_mem.new_sha)
+        self.assertEqual(d_stream.old_sha, d_mem.old_sha)
+
+    def test_stream_empty_new(self):
+        a = self._write("a.bin", rand_bytes(1000, seed=64))
+        b = self._write("b.bin", b"")
+        self.assertEqual(D.diff_ops_with_sig_stream(D.block_signature_file(a, 64),
+                                                    b, 64), [])
+
+    def test_stream_all_literal(self):
+        a = self._write("a.bin", rand_bytes(5000, seed=65))
+        b = self._write("b.bin", rand_bytes(5000, seed=66))
+        sig = D.block_signature_file(a, 1024)
+        self.assertEqual(D.diff_ops_with_sig_stream(sig, b, 1024),
+                         D.diff_ops_with_sig(sig, open(b, "rb").read(), 1024))
+
+    def test_large_file_auto_fallback_round_trip(self):
+        """70MB 旧文件、72MB 新文件：diff_files 不再报 64MB 上限，patch 回来一致。"""
+        a = self._write_chunks("old.bin", 70, seed=67)
+        new_path = os.path.join(self.tmp, "new.bin")
+        rnd = random.Random(68)
+        with open(a, "rb") as src, open(new_path, "wb") as dst:
+            # 前 10MB 原样
+            dst.write(src.read(10 << 20))
+            src.read(200 << 10)                       # 旧文件里这 200KB 被换掉
+            dst.write(rnd.randbytes(200 << 10))       # 换成新的随机内容
+            shutil.copyfileobj(src, dst)              # 剩下原样
+            dst.seek(0, os.SEEK_END)
+            with open(a, "rb") as src2:               # 再追加旧文件头 2MB
+                dst.write(src2.read(2 << 20))
+        d = D.diff_files(a, new_path)                  # 默认 max_bytes=64MB，必须自动走流式
+        self.assertGreater(os.path.getsize(new_path), D.DEFAULT_MAX_BYTES)
+        out = os.path.join(self.tmp, "out.bin")
+        got = D.patch_file(a, d, out)
+        self.assertEqual(got, D.sha256_hex(open(new_path, "rb").read()))
+        self.assertEqual(os.path.getsize(out), os.path.getsize(new_path))
+
+
 class TestChooseBlockSize(unittest.TestCase):
     def test_monotonic_and_clamped(self):
         self.assertEqual(D.choose_block_size(0), D.MIN_BLOCK_SIZE)

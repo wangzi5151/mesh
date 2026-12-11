@@ -529,6 +529,27 @@ class TestDeliveries(Base):
         self.assertEqual(self.q.forget_deliveries("t1"), 1)
         self.assertEqual([r["job_id"] for r in self.q.deliveries()], ["t2"])
 
+    def test_requeue_failed_only(self):
+        self.note("t1", attempts=10, next_at=0, state=Q.DELIVERY_FAILED, error="连不上")
+        self.note("t2", to="mesh://c/work", state=Q.DELIVERY_FAILED, attempts=3)
+        self.note("t3", to="mesh://d/work")  # 还在 pending，别碰它
+        self.note("t4", to="mesh://e/work", state=Q.DELIVERY_DONE)
+        self.assertEqual(self.q.requeue_failed_deliveries(now=500), 2)
+        rows = {r["job_id"]: r for r in self.q.deliveries()}
+        self.assertEqual((rows["t1"]["state"], rows["t1"]["attempts"],
+                          rows["t1"]["next_at"], rows["t1"]["error"]),
+                         (Q.DELIVERY_PENDING, 0, 500, ""))
+        self.assertEqual(rows["t2"]["state"], Q.DELIVERY_PENDING)
+        self.assertEqual(rows["t3"]["state"], Q.DELIVERY_PENDING)
+        self.assertEqual(rows["t4"]["state"], Q.DELIVERY_DONE)
+        due = self.q.due_deliveries(now=500)
+        # 按 next_at 先后：t3 本来就是 0，翻回来的 t1/t2 是 500
+        self.assertEqual([r["job_id"] for r in due], ["t3", "t1", "t2"])
+
+    def test_requeue_nothing_when_no_failed(self):
+        self.note("t1")
+        self.assertEqual(self.q.requeue_failed_deliveries(now=500), 0)
+
     def test_filter_by_job_and_state(self):
         self.note("t1")
         self.note("t2", to="mesh://c/work", state=Q.DELIVERY_FAILED)

@@ -42,3 +42,6 @@ jobs:
           python -m mesh.cli --version
           python -m mesh.cli doctor --db "$RUNNER_TEMP/mesh.db" --root w="$PWD"
           python -m mesh.cli hub --db "$RUNNER_TEMP/mesh.db" --once --node n1=http://127.0.0.1:1
+
+      - name: 端到端演示
+        run: python3 tools/demo.py

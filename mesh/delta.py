@@ -31,7 +31,9 @@
 ----
 v0.1 的 ``diff`` 在内存里完成（``max_bytes`` 默认 64MB，够覆盖 32MB 单文件上限）。
 ``patch_file`` 是流式的：拷块用 ``seek`` + 分片读，字面量直接写，内存占用与文件大小无关。
-超过 64MB 的流式差分见 ROADMAP 的 P1。
+0.5.4 起也有流式差分：``diff_files_stream`` / ``diff_ops_with_sig_stream``，新文件
+超过 64MB 时 ``diff_files`` 会自动走这条路。内存占用与文件大小无关（签名表除外，
+它本身就是要查的表）；32MB 的单文件分发上限是另一回事，见 ROADMAP。
 """
 
 from __future__ import annotations
@@ -43,10 +45,11 @@ import zlib
 
 __all__ = [
     "DeltaError", "WeakSum", "Delta",
-    "weak_checksum", "block_signature", "choose_block_size",
+    "weak_checksum", "block_signature", "block_signature_file", "choose_block_size",
     "diff", "patch", "diff_ops", "patch_ops",
-    "diff_ops_with_sig", "diff_with_sig",
-    "diff_files", "patch_file", "estimate", "encode_ops", "decode_ops",
+    "diff_ops_with_sig", "diff_ops_with_sig_stream", "diff_with_sig",
+    "diff_files", "diff_files_stream", "patch_file", "estimate", "encode_ops",
+    "decode_ops",
     "sha256_hex", "DEFAULT_BLOCK_SIZE", "MIN_BLOCK_SIZE", "MAX_BLOCK_SIZE",
 ]
 
@@ -287,6 +290,138 @@ def diff_ops_with_sig(sig, new, block_size=DEFAULT_BLOCK_SIZE):
     return ops
 
 
+def block_signature_file(path, block_size=DEFAULT_BLOCK_SIZE):
+    """流式算签名表：按块读旧文件，内存里只留一块。"""
+    _check_block_size(block_size)
+    sig = []
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(block_size)
+            if not chunk:
+                break
+            sig.append((weak_checksum(chunk), hashlib.sha256(chunk).hexdigest(),
+                        len(chunk)))
+    return sig
+
+
+def diff_ops_with_sig_stream(sig, new_path, block_size=DEFAULT_BLOCK_SIZE):
+    """用旧文件的**签名表**对新文件做流式差分。
+
+    算法和 ``diff_ops_with_sig`` 一模一样，只是新文件不进内存：一个滑动缓冲
+    （最多约 2MB）供着窗口和前瞻，读过的位置就扔掉。内存占用与文件大小无关
+    （签名表除外 —— 它本身就是要查的表，接收方本来就要把它发过来）。
+    """
+    _check_block_size(block_size)
+    if not isinstance(sig, (list, tuple)):
+        raise DeltaError("签名表必须是列表")
+
+    table = {}
+    for idx, entry in enumerate(sig):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            raise DeltaError("签名项必须是 (弱校验, 强校验, 长度)")
+        table.setdefault(entry[0], []).append(idx)
+
+    n = os.path.getsize(new_path)
+    ops = []
+    lit = bytearray()
+    pos = 0
+    win = 0
+    a = 1
+    b = 0
+    adler32 = zlib.adler32
+    sha256 = hashlib.sha256
+    MODL = MOD
+
+    buf = bytearray()
+    base = 0          # buf[0] 对应文件的绝对偏移
+    eof = False
+
+    with open(new_path, "rb") as f:
+        def fill(need):
+            """保证从 pos 起至少有 need 字节在 buf 里（除非到文件尾）。"""
+            nonlocal eof
+            while not eof and (len(buf) - (pos - base)) < need:
+                chunk = f.read(CHUNK)
+                if not chunk:
+                    eof = True
+                    break
+                buf.extend(chunk)
+
+        def compact():
+            """pos 前面的字节再也不会用到，扔掉，buf 不会越长越长。"""
+            nonlocal base
+            consumed = pos - base
+            if consumed >= CHUNK:
+                del buf[:consumed]
+                base = pos
+
+        while pos < n:
+            # 1) 把窗口撑满
+            if win < block_size:
+                end = pos + win
+                if end >= n:
+                    pass                                   # 尾部：不再增长
+                elif win == 0 and pos + block_size <= n:
+                    fill(block_size)
+                    v = adler32(buf[pos - base:pos - base + block_size]) & 0xFFFFFFFF
+                    a = v & 0xFFFF
+                    b = v >> 16
+                    win = block_size
+                    continue
+                else:
+                    fill(win + 1)
+                    byte = buf[pos - base + win]
+                    a = (a + byte) % MODL
+                    b = (b + a) % MODL
+                    win += 1
+                    continue
+
+            # 2) 窗口已满（或已到尾部）—— 尝试匹配
+            if win:
+                cands = table.get((b << 16) | a)
+                hit = -1
+                if cands:
+                    fill(win)
+                    strong = sha256(buf[pos - base:pos - base + win]).hexdigest()
+                    for idx in cands:
+                        entry = sig[idx]
+                        if entry[2] == win and entry[1] == strong:
+                            hit = idx
+                            break
+                if hit >= 0:
+                    if lit:
+                        ops.append(("l", bytes(lit)))
+                        lit = bytearray()
+                    ops.append(("c", hit))
+                    pos += win
+                    win = 0
+                    a = 1
+                    b = 0
+                    compact()
+                    continue
+
+            # 3) 没匹配上：最左字节进字面量，窗口右移（或收缩）
+            out = buf[pos - base]
+            lit.append(out)
+            if win:
+                nxt = pos + win
+                if nxt < n:
+                    fill(win + 1)
+                    inb = buf[pos - base + win]
+                    a = (a - out + inb) % MODL
+                    b = (b - win * out + a - 1) % MODL
+                else:
+                    a = (a - out) % MODL
+                    b = (b - win * out - 1) % MODL
+                    win -= 1
+            pos += 1
+            compact()
+
+    if lit:
+        ops.append(("l", bytes(lit)))
+    return ops
+
+
 def patch_ops(old, ops, block_size, expected_sha=None):
     """按指令序列重建新内容。"""
     _check_block_size(block_size)
@@ -391,7 +526,8 @@ def diff(old, new, block_size=None, max_bytes=DEFAULT_MAX_BYTES):
     """
     if len(new) > max_bytes:
         raise DeltaError(
-            "文件 %d 字节超过内存差分上限 %d 字节；请改用流式差分（见 ROADMAP P1）"
+            "文件 %d 字节超过内存差分上限 %d 字节；"
+            "内存里已有的数据改用 diff_files_stream（文件级流式差分）"
             % (len(new), max_bytes))
     if block_size is None:
         block_size = choose_block_size(len(old) or len(new))
@@ -407,7 +543,9 @@ def diff_with_sig(sig, new, block_size, old_sha="", max_bytes=DEFAULT_MAX_BYTES)
     """
     if len(new) > max_bytes:
         raise DeltaError(
-            "文件 %d 字节超过内存差分上限 %d 字节" % (len(new), max_bytes))
+            "文件 %d 字节超过内存差分上限 %d 字节；"
+            "内存里已有的数据改用 diff_files_stream（文件级流式差分）"
+            % (len(new), max_bytes))
     _check_block_size(block_size)
     ops = diff_ops_with_sig(sig, new, block_size)
     return Delta(block_size, ops, old_sha, sha256_hex(new), len(new))
@@ -454,8 +592,41 @@ def estimate(delta):
 # 文件级
 # --------------------------------------------------------------------------
 
+def _sha256_file(path):
+    """流式算一个文件的 sha256。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def diff_files_stream(old_path, new_path, block_size=None):
+    """两个文件之间的流式差分 —— 大文件专用。
+
+    旧文件按块读签名、新文件滑动窗口读，内存占用与文件大小无关
+    （签名表除外）。小文件没必要用这个，直接走 ``diff_files``。
+    """
+    new_size = os.path.getsize(new_path)
+    if block_size is None:
+        block_size = choose_block_size(new_size)
+    _check_block_size(block_size)
+    sig = block_signature_file(old_path, block_size)
+    ops = diff_ops_with_sig_stream(sig, new_path, block_size)
+    return Delta(block_size, ops, _sha256_file(old_path),
+                 _sha256_file(new_path), new_size)
+
+
 def diff_files(old_path, new_path, block_size=None, max_bytes=DEFAULT_MAX_BYTES):
-    """两个文件之间的差分。"""
+    """两个文件之间的差分。
+
+    新文件超过 ``max_bytes``（默认 64MB）时自动走流式路径，不再报错。
+    """
+    if os.path.getsize(new_path) > max_bytes:
+        return diff_files_stream(old_path, new_path, block_size)
     with open(old_path, "rb") as f:
         old = f.read()
     with open(new_path, "rb") as f:
